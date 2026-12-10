@@ -122,6 +122,7 @@
       if (mode === "guest") {
         swallow(e);
         if (!e.repeat && ["ArrowUp", "KeyW", "Space", "Enter", "ArrowLeft", "ArrowRight"].includes(e.code)) sendInput(type === "keydown");
+        if (type === "keydown" && !e.repeat && (e.code === "Escape" || e.code === "KeyP") && hostState.pz && conn && conn.open) conn.send({ t: "tap", x: hostState.pz[0], y: hostState.pz[1] });
         return;
       }
       // Host: the real Arrow Up key belongs to the guest now.
@@ -179,6 +180,7 @@
     c.on("open", () => {
       c.send({ t: "hello" });
       startStream(c.peer);
+      lastState = "";
       hidePanel();
       showBadge();
       toast("Friend joined!");
@@ -187,7 +189,8 @@
     });
     c.on("data", d => {
       if (!d || typeof d !== "object") return;
-      if (d.t === "d") setGuestKey(true);
+      if (d.t === "tap") { const cv = gameCanvas(); if (cv) { const r = cv.getBoundingClientRect(); tapGame({ x: r.left + d.x * r.width, y: r.top + d.y * r.height }); } }
+      else if (d.t === "d") setGuestKey(true);
       else if (d.t === "u") setGuestKey(false);
     });
     const gone = () => {
@@ -235,6 +238,28 @@
     }, 1000);
   }
 
+  // Host: tell the guest whether a match is being played (taps = jump) or the game is
+  // paused / on a menu (taps = press buttons), and show our room bar only then.
+  let lastState = "";
+  function pauseButtonPos() {
+    const rt = runtime(), cv = gameCanvas(); if (!rt || !cv) return null;
+    try {
+      const wi = rt.GetObjectClassByName("pause").GetInstances()[0].GetWorldInfo();
+      const r = cv.getBoundingClientRect();
+      const p = wi.GetLayer().LayerToCanvasCss(wi.GetX(), wi.GetY());
+      const q = wi.GetLayer().LayerToCanvasCss(wi.GetX() + wi.GetWidth(), wi.GetY());
+      return [p[0] / r.width, p[1] / r.height, Math.abs(q[0] - p[0]) / r.width];
+    } catch (e) { return null; }
+  }
+  setInterval(() => {
+    const playing = inMatch();
+    const badge = document.getElementById("mp-badge");
+    if (badge) badge.hidden = mode === "host" && playing && !!(conn && conn.open);
+    if (mode !== "host" || !conn || !conn.open) return;
+    const st = JSON.stringify({ t: "st", play: playing ? 1 : 0, pz: pauseButtonPos() });
+    if (st !== lastState) { lastState = st; try { conn.send(JSON.parse(st)); } catch (e) {} }
+  }, 200);
+
   // ---------- GUEST ----------
   async function joinRoom(code) {
     code = cleanCode(code);
@@ -251,6 +276,7 @@
       conn.on("data", d => {
         if (!d || typeof d !== "object") return;
         if (d.t === "full") { clearTimeout(failTimer); leaveOnline(); showError("That room is full.", true); }
+        if (d.t === "st") { hostState = d; const bar = document.getElementById("mp-guest-bar"); if (bar) bar.hidden = !!d.play; }
         if (d.t === "hello") { gotHello = true; clearTimeout(failTimer); showPanel(`<h2>CONNECTED!</h2><p class="mp-dim">Waiting for the game video…</p>${cancelBtn()}`); }
       });
       conn.on("close", () => { if (mode === "guest") { leaveOnline(); showError("Disconnected from the room."); } });
@@ -269,6 +295,7 @@
     });
   }
   let guestPointers = 0;
+  let hostState = { play: 1, pz: null };
   function sendInput(down) {
     if (mode !== "guest" || !conn || !conn.open) return;
     try { conn.send({ t: down ? "d" : "u" }); } catch (e) {}
@@ -280,13 +307,21 @@
     if (!view) {
       view = el(`<div id="mp-view"><video id="mp-video" playsinline autoplay></video>
         <div id="mp-touch"></div>
-        <div id="mp-guest-bar"><span>ROOM ${roomCode} - <b class="mp-blue-t">RIGHT TEAM</b> - TAP TO JUMP</span><button class="mp-mini" data-act="leave">LEAVE</button></div>
+        <div id="mp-guest-bar" hidden><span>ROOM ${roomCode} - <b class="mp-blue-t">RIGHT TEAM</b> - TAP TO JUMP</span><button class="mp-mini" data-act="leave">LEAVE</button></div>
         <div id="mp-tapplay" hidden><span>TAP TO START</span></div></div>`);
       root().appendChild(view);
       pixelize(view);
       const touch = view.querySelector("#mp-touch");
-      const down = e => { e.preventDefault(); guestPointers++; if (guestPointers === 1) sendInput(true); tryPlay(); };
-      const up = e => { e.preventDefault(); guestPointers = Math.max(0, guestPointers - 1); if (guestPointers === 0) sendInput(false); };
+      const down = e => {
+        e.preventDefault(); tryPlay();
+        const p = videoPoint(e);
+        // On a menu / pause screen, or tapping the pause button: press it on the host's game.
+        const pz = hostState.pz;
+        const onPause = p && pz && Math.hypot((p.x - pz[0]) * 1.6, p.y - pz[1]) < Math.max(0.07, pz[2]);
+        if (p && (!hostState.play || onPause)) { if (conn && conn.open) conn.send({ t: "tap", x: p.x, y: p.y }); return; }
+        guestPointers++; if (guestPointers === 1) sendInput(true);
+      };
+      const up = e => { e.preventDefault(); if (!guestPointers) return; guestPointers = Math.max(0, guestPointers - 1); if (guestPointers === 0) sendInput(false); };
       touch.addEventListener("pointerdown", down);
       touch.addEventListener("pointerup", up);
       touch.addEventListener("pointercancel", up);
@@ -296,6 +331,15 @@
     v.srcObject = stream;
     try { for (const r of c.peerConnection.getReceivers()) { if ("playoutDelayHint" in r) r.playoutDelayHint = 0; if ("jitterBufferTarget" in r) r.jitterBufferTarget = 0; } } catch (e) {}
     tryPlay();
+  }
+  // Where on the host's screen (0..1) a tap on the guest's video lands.
+  function videoPoint(e) {
+    const v = document.getElementById("mp-video"); if (!v || !v.videoWidth) return null;
+    const r = v.getBoundingClientRect();
+    const s = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+    const w = v.videoWidth * s, h = v.videoHeight * s;
+    const x = (e.clientX - r.left - (r.width - w) / 2) / w, y = (e.clientY - r.top - (r.height - h) / 2) / h;
+    return x < 0 || y < 0 || x > 1 || y > 1 ? null : { x, y };
   }
   function tryPlay() {
     const v = document.getElementById("mp-video"), btn = document.getElementById("mp-tapplay");
@@ -341,10 +385,24 @@
   });
   fontImg.src = "images/shared-0-sheet0.png";
 
+  // 3-tone shading copied from the BASKET (grey) and RANDOM (gold) title letters
+  const GRADS = { grey: [[255, 255, 255], [199, 207, 221], [146, 161, 185]], gold: [[255, 235, 87], [255, 200, 37], [255, 162, 20]] };
   function tintedSheet(rgb) {
     if (tinted[rgb]) return tinted[rgb];
     const c = document.createElement("canvas"); c.width = fontImg.width; c.height = fontImg.height;
     const g = c.getContext("2d"); g.drawImage(fontImg, 0, 0);
+    if (GRADS[rgb]) {
+      const pal = GRADS[rgb];
+      const id = g.getImageData(0, 0, c.width, c.height), d = id.data;
+      for (let i = 0; i < d.length; i += 4) {
+        if (!d[i + 3] || d[i] < 100) continue; // keep the black outline
+        const y = Math.floor(i / 4 / c.width) % 26 - 4; // row inside the glyph
+        const col = d[i] < 200 ? pal[2] : y <= 5 ? pal[0] : y <= 9 ? pal[1] : pal[2];
+        d[i] = col[0]; d[i + 1] = col[1]; d[i + 2] = col[2];
+      }
+      g.putImageData(id, 0, 0);
+      return (tinted[rgb] = c);
+    }
     const m = rgb.match(/\d+/g).map(Number);
     if (!(m[0] > 240 && m[1] > 240 && m[2] > 240)) {
       const id = g.getImageData(0, 0, c.width, c.height), d = id.data;
@@ -382,7 +440,10 @@
       acceptNode: n => (!n.nodeValue.trim() || n.parentElement.closest(".mp-tw,input,style,script")) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
     });
     const nodes = []; while (walker.nextNode()) nodes.push(walker.currentNode);
-    for (const n of nodes) n.replaceWith(textSpan(n.nodeValue, getComputedStyle(n.parentElement).color));
+    for (const n of nodes) {
+      const cs = getComputedStyle(n.parentElement);
+      n.replaceWith(textSpan(n.nodeValue, cs.getPropertyValue("--grad").trim() || cs.color));
+    }
   }
 
   // ---------- UI ----------
@@ -501,10 +562,10 @@
   .mp-tw{font-size:calc(var(--ts) * 16px);line-height:calc(var(--ts) * 18px);white-space:normal}
   #mp-panel{position:absolute;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center}
   .mp-box{width:100%;max-height:100%;overflow:auto;box-sizing:border-box;background:#000;border-top:${P(2)} solid #2a2a3c;border-bottom:${P(2)} solid #2a2a3c;padding:${P(7)} ${P(6)};display:flex;flex-direction:column;align-items:center;gap:${P(4)};text-align:center}
-  .mp-box h2{--ts:var(--ts-b);color:#ffb400;margin:0 0 ${P(1)};font-weight:normal}
+  .mp-box h2{--ts:var(--ts-b);--grad:grey;color:#fff;margin:0 0 ${P(1)};font-weight:normal}
   .mp-box p{margin:0;color:#fff}
   .mp-box .mp-dim{color:#8f8fa8}
-  .mp-code{--ts:var(--ts-h);color:#1095cb;margin:${P(-1)} 0}
+  .mp-code{--ts:var(--ts-h);--grad:gold;color:#ffc825;margin:${P(-1)} 0}
   .mp-btn,.mp-join{width:min(100%, ${P(150)})}
   .mp-btn{--c:#5a5a6e;--d:#35354a;box-sizing:border-box;background:var(--c);border:${P(1)} solid #000;border-radius:0;color:#fff;font:inherit;cursor:pointer;padding:${P(4)} ${P(4)} ${P(5)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 ${P(-2)} 0 var(--d),inset 0 ${P(1)} 0 rgba(255,255,255,.3),0 ${P(1)} 0 #000;-webkit-appearance:none;appearance:none}
   .mp-btn:active{transform:translateY(${P(1)});box-shadow:inset 0 ${P(-1)} 0 var(--d),inset 0 ${P(1)} 0 rgba(255,255,255,.3)}
@@ -517,11 +578,12 @@
   .mp-slot.cur{border-color:#ffb400;background:#22223a}
   .mp-slots input{position:absolute;inset:0;width:100%;height:100%;opacity:0;font-size:16px;border:0;padding:0;margin:0;background:transparent;color:transparent;caret-color:transparent}
   .mp-mini{--ts:var(--ts-s);font:inherit;padding:${P(1)} ${P(3)} ${P(2)};border:${P(1)} solid #000;border-radius:0;background:#d23b2b;box-shadow:inset 0 ${P(-1)} 0 #8a1e15;color:#fff;cursor:pointer;-webkit-appearance:none;appearance:none}
-  #mp-badge,#mp-guest-bar{position:absolute;left:50%;transform:translateX(-50%);top:${P(3)};background:#000;border:${P(1)} solid #2a2a3c;padding:${P(2)} ${P(2)} ${P(2)} ${P(4)};display:flex;gap:${P(4)};align-items:center;white-space:nowrap;z-index:3}
+  #mp-badge,#mp-guest-bar{position:absolute;left:50%;transform:translateX(-50%);top:${P(6)};display:flex;gap:${P(5)};align-items:center;white-space:nowrap;z-index:3}
+  #mp-badge[hidden],#mp-guest-bar[hidden]{display:none}
   #mp-view{position:absolute;inset:0;background:#000;touch-action:none}
   #mp-video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;pointer-events:none}
   #mp-touch{position:absolute;inset:0;touch-action:none}
-  #mp-tapplay{--ts:var(--ts-b);position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6);z-index:4}
+  #mp-tapplay{--ts:var(--ts-b);--grad:grey;position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6);z-index:4}
   #mp-tapplay[hidden]{display:none}
   #mp-toast{position:absolute;left:50%;bottom:${P(10)};transform:translate(-50%,${P(6)});background:#000;border:${P(1)} solid #fff;padding:${P(3)} ${P(6)};opacity:0;transition:opacity .15s steps(2),transform .15s steps(2);pointer-events:none!important;white-space:nowrap}
   #mp-toast.on{opacity:1;transform:translate(-50%,0)}`;
