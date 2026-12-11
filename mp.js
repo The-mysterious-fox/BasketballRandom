@@ -8,6 +8,34 @@
 (() => {
   "use strict";
 
+  // ---------- keep the game at 60 FPS ----------
+  // The game's physics moves a fixed 1/60 s every frame, so on 90/120/144 Hz screens
+  // the whole game ran too fast. Only let animation frames through at 60 per second.
+  (() => {
+    const realRaf = window.requestAnimationFrame.bind(window);
+    const realCancel = window.cancelAnimationFrame.bind(window);
+    const STEP = 1000 / 60;
+    const waiting = new Map();
+    let nextId = 0, rafId = 0, nextTime = 0;
+    function frame(t) {
+      rafId = 0;
+      if (!waiting.size) return;
+      if (t < nextTime - 2) { rafId = realRaf(frame); return; } // too soon: skip this screen refresh
+      nextTime = Math.max(nextTime + STEP, t - STEP); // keeps an even 60/s on 120/144 Hz
+      const cbs = [...waiting.values()]; waiting.clear();
+      for (const cb of cbs) { try { cb(t); } catch (e) { setTimeout(() => { throw e; }); } }
+    }
+    window.requestAnimationFrame = cb => {
+      const id = ++nextId; waiting.set(id, cb);
+      if (!rafId) rafId = realRaf(frame);
+      return id;
+    };
+    window.cancelAnimationFrame = id => {
+      waiting.delete(id);
+      if (!waiting.size && rafId) { realCancel(rafId); rafId = 0; }
+    };
+  })();
+
   const PEERJS_SRC = "https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js";
   const ID_PREFIX = "basketrandom-room-";
   const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ"; // no I / O
@@ -329,7 +357,6 @@
     }
     const v = view.querySelector("#mp-video");
     v.srcObject = stream;
-    try { for (const r of c.peerConnection.getReceivers()) { if ("playoutDelayHint" in r) r.playoutDelayHint = 0; if ("jitterBufferTarget" in r) r.jitterBufferTarget = 0; } } catch (e) {}
     tryPlay();
   }
   // Where on the host's screen (0..1) a tap on the guest's video lands.
